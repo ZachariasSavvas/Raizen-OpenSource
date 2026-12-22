@@ -1,4 +1,7 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
@@ -105,7 +108,28 @@ builder.Services.AddSingleton<ISyslogSender, SyslogSender>();
 
 // ── Health checks ────────────────────────────────────────────────────────────
 builder.Services.AddHealthChecks()
-    .AddNpgSql(builder.Configuration.GetConnectionString("Default")!, name: "database");
+    .AddNpgSql(builder.Configuration.GetConnectionString("Default")!, name: "database")
+    .AddCheck("disk-space", () =>
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Environment.CurrentDirectory);
+            if (string.IsNullOrEmpty(root)) return HealthCheckResult.Degraded("Cannot determine system drive.");
+            var drive = new DriveInfo(root);
+            if (!drive.IsReady || drive.TotalSize <= 0) return HealthCheckResult.Degraded("System drive not ready.");
+            var freePercent = (double)drive.AvailableFreeSpace / drive.TotalSize * 100;
+            var desc = $"{freePercent:F1}% free ({drive.AvailableFreeSpace / (1024 * 1024 * 1024.0):F1} GB)";
+            return freePercent < 5
+                ? HealthCheckResult.Unhealthy(desc)
+                : freePercent < 15
+                    ? HealthCheckResult.Degraded(desc)
+                    : HealthCheckResult.Healthy(desc);
+        }
+        catch (Exception ex)
+        {
+            return HealthCheckResult.Degraded($"Disk check failed: {ex.Message}");
+        }
+    });
 
 // ── Domain services ───────────────────────────────────────────────────────────
 builder.Services.AddScoped<IAdminAuthService, AdminAuthService>();
@@ -517,7 +541,33 @@ app.UseAuthorization();
 app.MapControllers();
 app.MapBlazorHub();
 app.MapRazorPages();
-app.MapHealthChecks("/health").AllowAnonymous();
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResponseWriter = async (context, report) =>
+    {
+        context.Response.ContentType = "application/json";
+        var result = new
+        {
+            status = report.Status.ToString(),
+            duration = $"{report.TotalDuration.TotalMilliseconds:F0}ms",
+            checks = report.Entries.Select(e => new
+            {
+                name = e.Key,
+                status = e.Value.Status.ToString(),
+                duration = $"{e.Value.Duration.TotalMilliseconds:F0}ms",
+                description = e.Value.Description,
+                error = e.Value.Exception?.Message,
+            }),
+        };
+        await context.Response.WriteAsJsonAsync(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    }
+}).AllowAnonymous();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = _ => false
+}).AllowAnonymous();
+
 app.MapFallbackToPage("/_Host");
 
 app.Run();
