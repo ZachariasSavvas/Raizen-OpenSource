@@ -367,21 +367,35 @@ public sealed class RequestService(
         request.ExecutionError = result.ErrorMessage;
         await db.SaveChangesAsync(ct);
 
-        // Update bulk operation counters if this request is part of a bulk op
+        // Update bulk operation counters atomically to avoid lost increments
+        // when multiple endpoints report results concurrently
         if (request.BulkOperationId.HasValue)
         {
-            var bulk = await db.Set<Models.BulkOperation>()
-                .FirstOrDefaultAsync(b => b.Id == request.BulkOperationId.Value, ct);
-            if (bulk is not null)
-            {
-                if (result.Succeeded) bulk.SucceededCount++;
-                else bulk.FailedCount++;
-
-                if (bulk.SucceededCount + bulk.FailedCount >= bulk.TotalCount)
-                    bulk.CompletedAt = DateTimeOffset.UtcNow;
-
-                await db.SaveChangesAsync(ct);
-            }
+            var bulkId = request.BulkOperationId.Value;
+            if (result.Succeeded)
+                await db.Database.ExecuteSqlRawAsync(
+                    """
+                    UPDATE bulk_operations
+                    SET "SucceededCount" = "SucceededCount" + 1,
+                        "CompletedAt" = CASE
+                            WHEN "SucceededCount" + "FailedCount" + 1 >= "TotalCount"
+                            THEN now()
+                            ELSE "CompletedAt"
+                        END
+                    WHERE "Id" = {0}
+                    """, bulkId);
+            else
+                await db.Database.ExecuteSqlRawAsync(
+                    """
+                    UPDATE bulk_operations
+                    SET "FailedCount" = "FailedCount" + 1,
+                        "CompletedAt" = CASE
+                            WHEN "SucceededCount" + "FailedCount" + 1 >= "TotalCount"
+                            THEN now()
+                            ELSE "CompletedAt"
+                        END
+                    WHERE "Id" = {0}
+                    """, bulkId);
         }
 
         var evt = result.Succeeded ? "request.succeeded" : "request.failed";

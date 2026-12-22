@@ -38,7 +38,7 @@ else
     logConfig = logConfig.WriteTo.EventLog(
         "Raizen Endpoint",
         manageEventSource: true,
-        restrictedToMinimumLevel: LogEventLevel.Warning);
+        restrictedToMinimumLevel: LogEventLevel.Error);
 
 Log.Logger = logConfig.CreateLogger();
 

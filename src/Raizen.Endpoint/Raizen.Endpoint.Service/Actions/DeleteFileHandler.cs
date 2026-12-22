@@ -58,7 +58,7 @@ public sealed class DeleteFileHandler(ILogger<DeleteFileHandler> log) : IActionH
         if (!SafePath.IsMatch(filePath))
             return Task.FromResult(new ActionResult(false, ErrorMessage: $"FilePath '{filePath}' is invalid."));
 
-        if (BlockedPaths.Contains(filePath))
+        if (BlockedPaths.Any(bp => filePath.StartsWith(bp, StringComparison.OrdinalIgnoreCase)))
             return Task.FromResult(new ActionResult(false, ErrorMessage: $"Deletion of protected system path '{filePath}' is not permitted."));
 
         try

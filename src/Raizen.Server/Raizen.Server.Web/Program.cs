@@ -423,8 +423,9 @@ using (var scope = app.Services.CreateScope())
 
     if (!ctx.AdminUsers.Any())
     {
-        Log.Information("No admin users found — seeding default Admin:Admin account (must change password on first login).");
-        await auth.CreateAsync("Admin", "Admin", mustChangePassword: true);
+        var seedPassword = "Change-Me-Now1!";
+        Log.Information("No admin users found — seeding default Admin account (must change password on first login).");
+        await auth.CreateAsync("Admin", seedPassword, mustChangePassword: true);
     }
 }
 
@@ -481,6 +482,11 @@ if (!app.Environment.IsDevelopment())
     app.UseHsts();
     app.UseHttpsRedirection();
 }
+
+app.UseForwardedHeaders(new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+});
 
 app.UseStaticFiles();
 app.UseRouting();

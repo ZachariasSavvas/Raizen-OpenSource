@@ -161,6 +161,10 @@ public sealed class AdminAuthService(IDbContextFactory<RaizenDbContext> dbFactor
     public async Task<AdminUser> CreateAsync(string username, string password,
         bool mustChangePassword = false, bool requiresMfa = false, string role = "Admin", CancellationToken ct = default)
     {
+        var (valid, error) = IAdminAuthService.ValidatePasswordPolicy(password);
+        if (!valid)
+            throw new InvalidOperationException(error!);
+
         await using var db = await dbFactory.CreateDbContextAsync(ct);
         var user = new AdminUser
         {
