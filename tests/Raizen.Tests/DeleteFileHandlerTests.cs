@@ -115,6 +115,27 @@ public sealed class DeleteFileHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task Execute_SystemSubPath_BlockedByPolicy()
+    {
+        var result = await _handler.ExecuteAsync(MakeRequest(@"C:\Windows\System32\drivers"), CancellationToken.None);
+        Assert.False(result.Succeeded);
+        Assert.Contains("protected", result.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task Execute_SimilarPrefix_NotBlocked()
+    {
+        // C:\WindowsOld starts with "C:\Windows" but is NOT a protected path
+        var dir = Path.Combine(_testDir, "WindowsOld");
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "cleanup.tmp");
+        File.WriteAllText(file, "data");
+
+        var result = await _handler.ExecuteAsync(MakeRequest(file), CancellationToken.None);
+        Assert.True(result.Succeeded, result.ErrorMessage);
+    }
+
+    [Fact]
     public async Task Execute_TraversalPath_Rejected()
     {
         var result = await _handler.ExecuteAsync(

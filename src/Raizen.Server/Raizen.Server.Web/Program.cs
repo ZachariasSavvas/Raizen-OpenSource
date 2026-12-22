@@ -423,9 +423,10 @@ using (var scope = app.Services.CreateScope())
 
     if (!ctx.AdminUsers.Any())
     {
-        var seedPassword = "Change-Me-Now1!";
-        Log.Information("No admin users found — seeding default Admin account (must change password on first login).");
-        await auth.CreateAsync("Admin", seedPassword, mustChangePassword: true);
+        var seedPassword = app.Configuration["Security:SeedAdminPassword"] ?? "Change-Me-Now1!";
+        var seedUsername = app.Configuration["Security:SeedAdminUsername"] ?? "Admin";
+        Log.Information("No admin users found — seeding default {Username} account (must change password on first login).", seedUsername);
+        await auth.CreateAsync(seedUsername, seedPassword, mustChangePassword: true);
     }
 }
 
