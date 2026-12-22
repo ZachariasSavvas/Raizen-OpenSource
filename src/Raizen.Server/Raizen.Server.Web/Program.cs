@@ -483,10 +483,13 @@ if (!app.Environment.IsDevelopment())
     app.UseHttpsRedirection();
 }
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+var fhOptions = new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
-});
+};
+fhOptions.KnownProxies.Add(System.Net.IPAddress.Loopback);
+fhOptions.KnownProxies.Add(System.Net.IPAddress.IPv6Loopback);
+app.UseForwardedHeaders(fhOptions);
 
 app.UseStaticFiles();
 app.UseRouting();
