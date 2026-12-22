@@ -42,8 +42,13 @@ public sealed class AgentUpdateService(
     {
     }
 
+    private const long MaxMsiSizeBytes = 100 * 1024 * 1024; // 100 MB
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(5);
+
     private static readonly Version LocalVersion = NormalizeVersion(
         Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0));
+
+    public static string LocalVersionString => LocalVersion.ToString();
 
     /// <summary>
     /// Normalizes a 4-component version (e.g. 1.1.0.0) to 3-component (1.1.0).
@@ -183,11 +188,16 @@ public sealed class AgentUpdateService(
 
         var expectedHash = payload.MsiSha256.ToLowerInvariant();
 
-        // ── 7. Download MSI into memory ──────────────────────────────────────────
+        // ── 7. Download MSI with size limit and timeout ──────────────────────────
         byte[] msiBytes;
         try
         {
-            using var msiResp = await client.GetAsync("api/v1/agent/msi", ct);
+            using var downloadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            downloadCts.CancelAfter(DownloadTimeout);
+
+            using var msiResp = await client.GetAsync("api/v1/agent/msi",
+                HttpCompletionOption.ResponseHeadersRead, downloadCts.Token);
+
             if (!msiResp.IsSuccessStatusCode)
             {
                 log.LogWarning("MSI download returned {Status}.", msiResp.StatusCode);
@@ -195,7 +205,29 @@ public sealed class AgentUpdateService(
                 return;
             }
 
-            msiBytes = await msiResp.Content.ReadAsByteArrayAsync(ct);
+            var contentLength = msiResp.Content.Headers.ContentLength;
+            if (contentLength > MaxMsiSizeBytes)
+            {
+                log.LogError("MSI is too large ({Size:N0} bytes, limit {Limit:N0}).",
+                    contentLength, MaxMsiSizeBytes);
+                health.UpdateChecked("msi-too-large",
+                    $"MSI is {contentLength:N0} bytes, limit is {MaxMsiSizeBytes:N0}.");
+                return;
+            }
+
+            msiBytes = await ReadWithSizeLimitAsync(msiResp.Content, downloadCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            log.LogError("MSI download timed out after {Timeout}.", DownloadTimeout);
+            health.UpdateChecked("msi-download-timeout",
+                $"Download timed out after {DownloadTimeout.TotalMinutes:N0} minutes.");
+            return;
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("size limit"))
+        {
+            health.UpdateChecked("msi-too-large", ex.Message);
+            return;
         }
         catch (Exception ex)
         {
@@ -235,7 +267,16 @@ public sealed class AgentUpdateService(
             return;
         }
 
-        // ── 10. Launch msiexec (fire-and-forget) ─────────────────────────────────
+        // ── 10. Write update marker for rollback tracking ─────────────────────────
+        new UpdateMarker
+        {
+            PreviousVersion = LocalVersion.ToString(),
+            TargetVersion = serverVersion.ToString(),
+            StartedAt = DateTimeOffset.UtcNow,
+            AttemptCount = (UpdateMarker.Load()?.AttemptCount ?? 0) + 1,
+        }.Save();
+
+        // ── 11. Launch msiexec (fire-and-forget) ─────────────────────────────────
         // msiexec stops this service, replaces the binaries, and restarts it.
         // We do not wait — the process will stop us before it finishes.
         var logPath = Path.Combine(Path.GetTempPath(), "raizen-update.log");
@@ -257,7 +298,60 @@ public sealed class AgentUpdateService(
         {
             log.LogError(ex, "Failed to launch msiexec for update.");
             health.UpdateChecked("msiexec-launch-failed", ex.Message);
+            TryDeleteFile(msiPath);
+            UpdateMarker.Delete();
         }
+    }
+
+    private async Task<byte[]> ReadWithSizeLimitAsync(HttpContent content, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        var capacity = content.Headers.ContentLength.HasValue
+            ? (int)Math.Min(content.Headers.ContentLength.Value, MaxMsiSizeBytes)
+            : 0;
+        using var ms = new MemoryStream(capacity);
+        var buffer = new byte[81920];
+        long totalRead = 0;
+        int bytesRead;
+        while ((bytesRead = await stream.ReadAsync(buffer, ct)) > 0)
+        {
+            totalRead += bytesRead;
+            if (totalRead > MaxMsiSizeBytes)
+            {
+                log.LogError("MSI download exceeded {Limit:N0} byte size limit mid-stream.",
+                    MaxMsiSizeBytes);
+                throw new InvalidOperationException(
+                    $"MSI exceeded {MaxMsiSizeBytes:N0} byte size limit.");
+            }
+            ms.Write(buffer, 0, bytesRead);
+        }
+        return ms.ToArray();
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { File.Delete(path); } catch { }
+    }
+
+    public static void CleanupStaleTempMsis(ILogger? log = null)
+    {
+        try
+        {
+            foreach (var file in Directory.GetFiles(Path.GetTempPath(), "RaizenEndpoint-*.msi"))
+            {
+                try
+                {
+                    var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(file);
+                    if (age > TimeSpan.FromDays(1))
+                    {
+                        File.Delete(file);
+                        log?.LogDebug("Cleaned up stale temp MSI: {Path}", file);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     private HttpClient BuildClient(RaizenEndpointConfig config)

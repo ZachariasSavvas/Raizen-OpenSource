@@ -1025,7 +1025,158 @@ public sealed class AgentAutoUpdateTests
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  16. Edge case: version payload with empty version inside signed JSON
+    //  16. MSI size limit — oversized Content-Length rejected before streaming
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private sealed class OversizedMsiHandler : HttpMessageHandler
+    {
+        public bool VersionCalled { get; private set; }
+        public bool MsiCalled { get; private set; }
+        public string? VersionResponseJson { get; set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+
+            if (path.Contains("agent/version"))
+            {
+                VersionCalled = true;
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                if (VersionResponseJson is not null)
+                    resp.Content = new StringContent(VersionResponseJson, Encoding.UTF8, "application/json");
+                return Task.FromResult(resp);
+            }
+
+            if (path.Contains("agent/msi"))
+            {
+                MsiCalled = true;
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Content = new ByteArrayContent([1, 2, 3]);
+                resp.Content.Headers.ContentLength = 200 * 1024 * 1024; // 200 MB — over the limit
+                return Task.FromResult(resp);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    [Fact]
+    public async Task CheckAndUpdate_OversizedMsi_Rejected()
+    {
+        var (priv, pub) = GenerateKeyPair();
+        var (json, _, _) = CreateSignedUpdatePackage("99.0.0", priv, pub);
+
+        var handler = new OversizedMsiHandler { VersionResponseJson = json };
+        var factory = new FakeHttpClientFactory(handler);
+        using var configLoader = CreateTestConfigLoader("https://test:5001", "testkey", pub);
+        var svc = new AgentUpdateService(configLoader, factory, NullLogger<AgentUpdateService>.Instance);
+
+        await svc.CheckAndUpdateAsync(CancellationToken.None);
+
+        Assert.True(handler.VersionCalled);
+        Assert.True(handler.MsiCalled);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  17. UpdateMarker — load/save/delete round-trip
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void UpdateMarker_SaveLoadDelete_RoundTrip()
+    {
+        UpdateMarker.Delete();
+
+        Assert.Null(UpdateMarker.Load());
+
+        var marker = new UpdateMarker
+        {
+            PreviousVersion = "1.0.0",
+            TargetVersion = "2.0.0",
+            StartedAt = DateTimeOffset.UtcNow,
+            AttemptCount = 1,
+        };
+        marker.Save();
+
+        var loaded = UpdateMarker.Load();
+        Assert.NotNull(loaded);
+        Assert.Equal("1.0.0", loaded.PreviousVersion);
+        Assert.Equal("2.0.0", loaded.TargetVersion);
+        Assert.Equal(1, loaded.AttemptCount);
+
+        UpdateMarker.Delete();
+        Assert.Null(UpdateMarker.Load());
+    }
+
+    [Fact]
+    public void UpdateMarker_AttemptCount_Increments()
+    {
+        UpdateMarker.Delete();
+
+        new UpdateMarker { AttemptCount = 1 }.Save();
+        var loaded = UpdateMarker.Load();
+        Assert.NotNull(loaded);
+
+        new UpdateMarker { AttemptCount = loaded.AttemptCount + 1 }.Save();
+        loaded = UpdateMarker.Load();
+        Assert.Equal(2, loaded!.AttemptCount);
+
+        UpdateMarker.Delete();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  18. LocalVersionString is accessible
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void LocalVersionString_IsNotNullOrEmpty()
+    {
+        Assert.False(string.IsNullOrEmpty(AgentUpdateService.LocalVersionString));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  19. CleanupStaleTempMsis deletes old files
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void CleanupStaleTempMsis_DeletesOldFiles()
+    {
+        var oldFile = Path.Combine(Path.GetTempPath(), "RaizenEndpoint-0.0.1.msi");
+        try
+        {
+            File.WriteAllBytes(oldFile, [0]);
+            File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddDays(-2));
+
+            AgentUpdateService.CleanupStaleTempMsis();
+
+            Assert.False(File.Exists(oldFile));
+        }
+        finally
+        {
+            if (File.Exists(oldFile)) File.Delete(oldFile);
+        }
+    }
+
+    [Fact]
+    public void CleanupStaleTempMsis_KeepsRecentFiles()
+    {
+        var recentFile = Path.Combine(Path.GetTempPath(), "RaizenEndpoint-0.0.2.msi");
+        try
+        {
+            File.WriteAllBytes(recentFile, [0]);
+
+            AgentUpdateService.CleanupStaleTempMsis();
+
+            Assert.True(File.Exists(recentFile));
+        }
+        finally
+        {
+            if (File.Exists(recentFile)) File.Delete(recentFile);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  20. Edge case: version payload with empty version inside signed JSON
     // ═══════════════════════════════════════════════════════════════════════════
 
     [Fact]
